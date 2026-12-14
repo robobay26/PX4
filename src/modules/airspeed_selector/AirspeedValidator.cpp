@@ -42,6 +42,8 @@
 AirspeedValidator::AirspeedValidator()
 {
 	reset_CAS_scale_check(); //this resets all elements of the Vectors to NAN
+	_fp_integrators_settled.set_hysteresis_time_from(false, kFpSettleTime);
+	_fp_failing.set_hysteresis_time_from(false, _checks_fail_delay * 1_s);
 }
 
 void
@@ -60,15 +62,15 @@ AirspeedValidator::update_airspeed_validator(const airspeed_validator_update_dat
 	check_load_factor(input_data.accel_z, input_data.ground_contact);
 	check_airspeed_innovation(input_data.timestamp, input_data.vel_test_ratio, input_data.hdg_test_ratio,
 				  input_data.ground_velocity, input_data.gnss_valid);
-	check_first_principle(input_data.timestamp, input_data.fixed_wing_throttle_filtered,
-			      input_data.fixed_wing_tecs_throttle_trim, input_data.tecs_timestamp, input_data.q_att);
+	check_first_principle(input_data.timestamp, input_data.level_flight_and_sensor_used, input_data.tecs_throttle_integ,
+			      input_data.tecs_pitch_integ);
 	update_airspeed_valid_status(input_data.timestamp);
 }
 
 void
 AirspeedValidator::reset_airspeed_to_invalid(const uint64_t timestamp)
 {
-	_airspeed_valid = false;
+	_failed_checks |= CHECK_TYPE_DATA_MISSING_BIT;
 	_time_checks_failed = timestamp;
 }
 
@@ -200,7 +202,7 @@ AirspeedValidator::check_airspeed_data_stuck(uint64_t time_now)
 	// Only consider fixed-wing flight as some airspeed sensors have a very low resolution around 0m/s and
 	// can output the exact same value for several seconds then.
 
-	if (!_data_stuck_check_enabled) {
+	if (!(_enabled_checks & CHECK_TYPE_DATA_STUCK_BIT)) {
 		_data_stuck_test_failed = false;
 		return;
 	}
@@ -225,7 +227,7 @@ AirspeedValidator::check_airspeed_innovation(uint64_t time_now, float estimator_
 	}
 
 	// reset states if check is disabled, we are not flying or wind estimator was just initialized/reset
-	if (!_innovation_check_enabled || !_in_fixed_wing_flight || (time_now - _time_wind_estimator_initialized) < 5_s) {
+	if (!(_enabled_checks & CHECK_TYPE_INNOVATION_BIT) || !_in_fixed_wing_flight || (time_now - _time_wind_estimator_initialized) < 5_s) {
 		_innovations_check_failed = false;
 		_aspd_innov_integ_state = 0.f;
 
@@ -263,7 +265,7 @@ AirspeedValidator::check_load_factor(float accel_z, bool ground_contact)
 
 	// The check is also suspended while the land detector reports ground contact. After touchdown the airspeed
 	// collapses while the vehicle is not yet detected as landed (e.g. landing in Stabilized mode).
-	if (!_load_factor_check_enabled || ground_contact) {
+	if (!(_enabled_checks & CHECK_TYPE_LOAD_FACTOR_BIT) || ground_contact) {
 		_load_factor_ratio = 0.5f;
 		_load_factor_check_failed = false;
 		return;
@@ -287,92 +289,56 @@ AirspeedValidator::check_load_factor(float accel_z, bool ground_contact)
 }
 
 void
-AirspeedValidator::check_first_principle(const uint64_t timestamp, const float throttle_fw, const float throttle_trim,
-		const uint64_t tecs_timestamp, const Quatf &att_q)
+AirspeedValidator::check_first_principle(uint64_t timestamp, bool level_flight_and_sensor_used,
+		float tecs_throttle_integ, float tecs_pitch_integ)
 {
-	if (! _first_principle_check_enabled) {
-		_first_principle_check_failed = false;
-		_time_last_first_principle_check_passing = timestamp;
-		return;
+	_fp_integrators_settled.set_state_and_update(level_flight_and_sensor_used && _in_fixed_wing_flight, timestamp);
+
+	const matrix::Vector2f integrators(tecs_throttle_integ, tecs_pitch_integ);
+	_fp_failing.set_state_and_update((_enabled_checks & CHECK_TYPE_FIRST_PRINCIPLE_BIT) && _fp_integrators_settled.get_state()
+					 && integrators.isAllFinite() && integrators.dot(_fp_inverse_intercepts) > 1.f, timestamp);
+
+	if (_fp_failing.get_state()) {
+		_failed_checks |= CHECK_TYPE_FIRST_PRINCIPLE_BIT;
 	}
+}
 
-	const float pitch = matrix::Eulerf(att_q).theta();
-	const hrt_abstime tecs_dt = timestamp - tecs_timestamp; // return if TECS data is old (TECS not running)
-
-	if (!_in_fixed_wing_flight || tecs_dt > 500_ms || !PX4_ISFINITE(_IAS) || !PX4_ISFINITE(throttle_fw)
-	    || !PX4_ISFINITE(throttle_trim) || !PX4_ISFINITE(pitch)) {
-		// do not do anything in that case
-		return;
-	}
-
-	const float dt = static_cast<float>(timestamp - _time_last_first_principle_check) * 1e-6f;
-	_time_last_first_principle_check = timestamp;
-
-	// update filters
-	if (dt < FLT_EPSILON || dt > 1.f) {
-		// reset if dt is too large
-		_IAS_derivative.reset(0.f);
-		_pitch_filtered.reset(pitch);
-		_time_last_first_principle_check_passing = timestamp;
-
-	} else {
-		// update filters, with different time constant
-		_IAS_derivative.setParameters(dt, 5.f);
-		_pitch_filtered.setParameters(dt, 1.5f);
-
-		_IAS_derivative.update(_IAS);
-		_pitch_filtered.update(pitch);
-	}
-
-	// declare high throttle if more than 5% above trim
-	const float high_throttle_threshold = math::min(throttle_trim + kHighThrottleDelta, _param_throttle_max);
-	const bool high_throttle = throttle_fw > high_throttle_threshold;
-	const bool pitching_down = _pitch_filtered.getState() < _param_psp_off;
-
-	// check if the airspeed derivative is too low given the throttle and pitch
-	const bool check_failing = _IAS_derivative.getState() < kIASDerivateThreshold && high_throttle && pitching_down;
-
-	if (!check_failing) {
-		_time_last_first_principle_check_passing = timestamp;
-		_first_principle_check_failed = false;
-	}
-
-	if (timestamp - _time_last_first_principle_check_passing > _aspd_fp_t_window * 1_s) {
-		// only update the test_failed flag once the timeout since first principle check failing is over
-		_first_principle_check_failed = check_failing;
-	}
+void
+AirspeedValidator::set_fp_intercepts(float throttle_integ, float pitch_integ)
+{
+	// a zero intercept ignores that integrator
+	_fp_inverse_intercepts(0) = fabsf(throttle_integ) > FLT_EPSILON ? 1.f / throttle_integ : 0.f;
+	_fp_inverse_intercepts(1) = fabsf(pitch_integ) > FLT_EPSILON ? 1.f / pitch_integ : 0.f;
 }
 
 void
 AirspeedValidator::update_airspeed_valid_status(const uint64_t timestamp)
 {
-	if (_data_stuck_test_failed || _innovations_check_failed || _load_factor_check_failed
-	    || _first_principle_check_failed) {
-		// at least one check (data stuck, innovation or load factor) failed, so record timestamp
+	const uint8_t failing_checks = (_data_stuck_test_failed ? CHECK_TYPE_DATA_STUCK_BIT : 0)
+				       | (_innovations_check_failed ? CHECK_TYPE_INNOVATION_BIT : 0)
+				       | (_load_factor_check_failed ? CHECK_TYPE_LOAD_FACTOR_BIT : 0);
+
+	if (failing_checks) {
 		_time_checks_failed = timestamp;
 
-	} else if (! _data_stuck_test_failed && !_innovations_check_failed
-		   && !_load_factor_check_failed && !_first_principle_check_failed) {
-		// all checks(data stuck, innovation and load factor) must pass to declare airspeed good
+	} else {
 		_time_checks_passed = timestamp;
 	}
 
-	if (_airspeed_valid) {
-		// A simultaneous load factor and innovaton check fail makes it more likely that a large
-		// airspeed measurement fault has developed, so a fault should be declared immediately
-		const bool both_checks_failed = (_innovations_check_failed && _load_factor_check_failed);
+	// A simultaneous load factor and innovaton check fail makes it more likely that a large
+	// airspeed measurement fault has developed, so a fault should be declared immediately
+	const bool both_checks_failed = (_innovations_check_failed && _load_factor_check_failed);
 
-		// Because the innovation and load factor checks are subject to short duration false positives
-		// a timeout period is applied.
-		const bool single_check_fail_timeout = (timestamp - _time_checks_passed) > _checks_fail_delay * 1_s;
+	// Because the innovation and load factor checks are subject to short duration false positives
+	// a timeout period is applied.
+	const bool single_check_fail_timeout = (timestamp - _time_checks_passed) > _checks_fail_delay * 1_s;
 
-		if (both_checks_failed || single_check_fail_timeout || _data_stuck_test_failed) {
+	if (both_checks_failed || single_check_fail_timeout || _data_stuck_test_failed) {
+		_failed_checks |= failing_checks;
+	}
 
-			_airspeed_valid = false;
-		}
-
-	} else if (_checks_clear_delay > 0.f && (timestamp - _time_checks_failed) > _checks_clear_delay * 1_s) {
-		// re-enabling is only possible if the clear delay is positive
-		_airspeed_valid = true;
+	if (_checks_clear_delay > 0.f && (timestamp - _time_checks_failed) > _checks_clear_delay * 1_s) {
+		// the first principle failure stays: without the sensor in use the integrators carry no information about it
+		_failed_checks &= CHECK_TYPE_FIRST_PRINCIPLE_BIT;
 	}
 }

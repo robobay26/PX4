@@ -130,6 +130,9 @@ Please continue reading for [upgrade instructions](#upgrade-guide).
 - **Arming without a rally point is denied again when [RTL_TYPE](../advanced_config/parameter_reference.md#RTL_TYPE) is `5`.**
   PX4 v1.18 only warned.
   The new [COM_ARM_RTL_REQ](../advanced_config/parameter_reference.md#COM_ARM_RTL_REQ) sets the behaviour: `1` (the default) denies arming, `0` only warns as v1.18 did.
+- **The airspeed [first principle check](../advanced_config/airspeed_validation.md#first-principle-check) is disabled until its new limits are set.**
+  It now checks the TECS integrators against [ASPD_FP_THR](../advanced_config/parameter_reference.md#ASPD_FP_THR) and [ASPD_FP_PTCH](../advanced_config/parameter_reference.md#ASPD_FP_PTCH), which default to `0` and have to be tuned per airframe.
+  `ASPD_FP_T_WINDOW` has been removed. ([PX4-Autopilot#30314](https://github.com/PX4/PX4-Autopilot/pull/30314))
 
 ## Other changes
 

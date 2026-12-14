@@ -135,7 +135,7 @@ private:
 	uORB::Subscription _position_setpoint_triplet_sub{ORB_ID(position_setpoint_triplet)};
 	uORB::Subscription _launch_detection_status_sub{ORB_ID(launch_detection_status)};
 	uORB::SubscriptionMultiArray<airspeed_s, MAX_NUM_AIRSPEED_SENSORS> _airspeed_subs{ORB_ID::airspeed};
-	uORB::SubscriptionData<flight_phase_estimation_s> _flight_phase_estimation_sub{ORB_ID(flight_phase_estimation)};
+	uORB::Subscription _flight_phase_estimation_sub{ORB_ID(flight_phase_estimation)};
 
 
 	tecs_status_s _tecs_status {};
@@ -164,6 +164,7 @@ private:
 	float _ground_minus_wind_TAS{NAN}; /**< true airspeed from groundspeed minus windspeed */
 	float _ground_minus_wind_CAS{NAN}; /**< calibrated airspeed from groundspeed minus windspeed */
 	bool _armed_prev{false};
+	bool _level_flight{false};
 
 	hrt_abstime _time_last_airspeed_update[MAX_NUM_AIRSPEED_SENSORS] {};
 
@@ -206,20 +207,6 @@ private:
 	}
 
 
-	enum CheckTypeBits {
-		CHECK_TYPE_ONLY_DATA_MISSING_BIT = (1 << 0),
-		CHECK_TYPE_DATA_STUCK_BIT = (1 << 1),
-		CHECK_TYPE_INNOVATION_BIT = (1 << 2),
-		CHECK_TYPE_LOAD_FACTOR_BIT = (1 << 3),
-		CHECK_TYPE_FIRST_PRINCIPLE_BIT = (1 << 4)
-	};
-
-
-	param_t _param_handle_pitch_sp_offset{PARAM_INVALID};
-	float _param_pitch_sp_offset{0.0f};
-	param_t _param_handle_fw_thr_max{PARAM_INVALID};
-	float _param_fw_thr_max{0.0f};
-
 	AlphaFilter<float> _throttle_filtered{_kThrottleFilterTimeConstant};
 	uint64_t _t_last_throttle_fw{0};
 
@@ -240,7 +227,8 @@ private:
 		(ParamFloat<px4::params::ASPD_FS_T_START>) _param_aspd_fs_t_start, /**<  delay to declare airspeed valid again */
 
 		(ParamFloat<px4::params::ASPD_WERR_THR>) _param_aspd_werr_thr,
-		(ParamFloat<px4::params::ASPD_FP_T_WINDOW>) _param_aspd_fp_t_window,
+		(ParamFloat<px4::params::ASPD_FP_THR>) _param_aspd_fp_thr,
+		(ParamFloat<px4::params::ASPD_FP_PTCH>) _param_aspd_fp_ptch,
 
 		// external parameters
 		(ParamFloat<px4::params::FW_AIRSPD_STALL>) _param_fw_airspd_stall,
@@ -249,7 +237,8 @@ private:
 		(ParamFloat<px4::params::FW_AIRSPD_MAX>) _param_fw_airspd_max,
 		(ParamFloat<px4::params::FW_THR_ASPD_MIN>) _param_fw_thr_aspd_min,
 		(ParamFloat<px4::params::FW_THR_TRIM>) _param_fw_thr_trim,
-		(ParamFloat<px4::params::FW_THR_ASPD_MAX>) _param_fw_thr_aspd_max
+		(ParamFloat<px4::params::FW_THR_ASPD_MAX>) _param_fw_thr_aspd_max,
+		(ParamBool<px4::params::FW_USE_AIRSPD>) _param_fw_use_airspd
 	)
 
 	void init(); 	/**< initialization of the airspeed validator instances */
@@ -259,7 +248,7 @@ private:
 	void update_wind_estimator_sideslip(); /**< update the wind estimator instance only fusing sideslip */
 	void update_ground_minus_wind_airspeed(); /**< update airspeed estimate based on groundspeed minus windspeed */
 	void select_airspeed_and_publish(); /**< select airspeed sensor (or groundspeed-windspeed) */
-	float get_synthetic_airspeed(float throttle);
+	float get_synthetic_airspeed();
 	void update_throttle_filter(hrt_abstime t_now);
 };
 
@@ -269,8 +258,6 @@ AirspeedModule::AirspeedModule():
 	ModuleParams(nullptr),
 	ScheduledWorkItem(MODULE_NAME, px4::wq_configurations::nav_and_controllers)
 {
-	_param_handle_pitch_sp_offset = param_find("FW_PSP_OFF");
-	_param_handle_fw_thr_max = param_find("FW_THR_MAX");
 	// initialise parameters
 	update_params();
 
@@ -445,9 +432,11 @@ AirspeedModule::Run()
 		input_data.ground_contact = _vehicle_land_detected.ground_contact;
 		input_data.vel_test_ratio = _estimator_status.vel_test_ratio;
 		input_data.hdg_test_ratio = _estimator_status.hdg_test_ratio;
-		input_data.tecs_timestamp = _tecs_status.timestamp;
-		input_data.fixed_wing_throttle_filtered = _throttle_filtered.getState();
-		input_data.fixed_wing_tecs_throttle_trim = _tecs_status.throttle_trim;
+
+		// NaN integrators stop the first principle check
+		const bool tecs_running = _time_now_usec < _tecs_status.timestamp + 500_ms;
+		input_data.tecs_throttle_integ = tecs_running ? _tecs_status.throttle_integ : NAN;
+		input_data.tecs_pitch_integ = tecs_running ? _tecs_status.pitch_integ : NAN;
 
 		// iterate through all airspeed sensors, poll new data from them and update their validators
 		for (int i = 0; i < _number_of_airspeed_sensors; i++) {
@@ -486,6 +475,9 @@ AirspeedModule::Run()
 				}
 
 				input_data.in_fixed_wing_flight = (in_air_fixed_wing && !_in_takeoff_situation);
+				// the TECS integrators only reflect the sensor TECS uses, and need time to settle after a switch
+				input_data.level_flight_and_sensor_used = _level_flight && _param_fw_use_airspd.get()
+						&& _valid_airspeed_src == static_cast<AirspeedSource>(i + 1);
 
 				// push input data into airspeed validator
 				_airspeed_validator[i].update_airspeed_validator(input_data);
@@ -552,14 +544,6 @@ void AirspeedModule::update_params()
 {
 	updateParams();
 
-	if (_param_handle_pitch_sp_offset != PARAM_INVALID) {
-		param_get(_param_handle_pitch_sp_offset, &_param_pitch_sp_offset);
-	}
-
-	if (_param_handle_fw_thr_max != PARAM_INVALID) {
-		param_get(_param_handle_fw_thr_max, &_param_fw_thr_max);
-	}
-
 	const float prev_scale[MAX_NUM_AIRSPEED_SENSORS] = {
 		_param_airspeed_scale[0],
 		_param_airspeed_scale[1],
@@ -597,17 +581,8 @@ void AirspeedModule::update_params()
 		_airspeed_validator[i].set_checks_clear_delay(_param_aspd_fs_t_start.get());
 		_airspeed_validator[i].set_airspeed_stall(_param_fw_airspd_stall.get());
 
-		_airspeed_validator[i].set_enable_data_stuck_check(_param_aspd_do_checks.get() &
-				CheckTypeBits::CHECK_TYPE_DATA_STUCK_BIT);
-		_airspeed_validator[i].set_enable_innovation_check(_param_aspd_do_checks.get() &
-				CheckTypeBits::CHECK_TYPE_INNOVATION_BIT);
-		_airspeed_validator[i].set_enable_load_factor_check(_param_aspd_do_checks.get() &
-				CheckTypeBits::CHECK_TYPE_LOAD_FACTOR_BIT);
-		_airspeed_validator[i].set_enable_first_principle_check(_param_aspd_do_checks.get() &
-				CheckTypeBits::CHECK_TYPE_FIRST_PRINCIPLE_BIT);
-		_airspeed_validator[i].set_psp_off_param(math::radians(_param_pitch_sp_offset));
-		_airspeed_validator[i].set_throttle_max_param(_param_fw_thr_max);
-		_airspeed_validator[i].set_fp_t_window(_param_aspd_fp_t_window.get());
+		_airspeed_validator[i].set_enabled_checks(_param_aspd_do_checks.get());
+		_airspeed_validator[i].set_fp_intercepts(_param_aspd_fp_thr.get(), _param_aspd_fp_ptch.get());
 	}
 }
 
@@ -695,6 +670,11 @@ void AirspeedModule::poll_topics()
 
 	_tecs_status_sub.update(&_tecs_status);
 
+	flight_phase_estimation_s flight_phase_estimation{};
+	_flight_phase_estimation_sub.copy(&flight_phase_estimation);
+	_level_flight = flight_phase_estimation.flight_phase == flight_phase_estimation_s::FLIGHT_PHASE_LEVEL
+			&& _time_now_usec < flight_phase_estimation.timestamp + 2_s;
+
 	if (_vehicle_attitude_sub.updated()) {
 		vehicle_attitude_s vehicle_attitude;
 		_vehicle_attitude_sub.update(&vehicle_attitude);
@@ -777,8 +757,7 @@ void AirspeedModule::select_airspeed_and_publish()
 	}
 
 	const bool airspeed_sensor_switching_allowed = _number_of_airspeed_sensors > 0 &&
-			_param_aspd_primary.get() > static_cast<int>(AirspeedSource::GROUND_MINUS_WIND)
-			&& _param_aspd_do_checks.get();
+			_param_aspd_primary.get() > static_cast<int>(AirspeedSource::GROUND_MINUS_WIND);
 
 	const bool airspeed_sensor_added = _prev_number_of_airspeed_sensors < _number_of_airspeed_sensors;
 
@@ -878,10 +857,6 @@ void AirspeedModule::select_airspeed_and_publish()
 	airspeed_validated.indicated_airspeed_m_s = NAN;
 	airspeed_validated.calibrated_airspeed_m_s = NAN;
 	airspeed_validated.true_airspeed_m_s = NAN;
-	airspeed_validated.airspeed_derivative_filtered = NAN;
-	airspeed_validated.pitch_filtered = NAN;
-
-	airspeed_validated.throttle_filtered = _throttle_filtered.getState();
 
 	airspeed_validated.airspeed_source = valid_airspeed_index;
 	_prev_airspeed_src = _valid_airspeed_src;
@@ -895,14 +870,12 @@ void AirspeedModule::select_airspeed_and_publish()
 		airspeed_validated.calibrated_airspeed_m_s = _ground_minus_wind_CAS;
 		airspeed_validated.true_airspeed_m_s = _ground_minus_wind_TAS;
 		airspeed_validated.calibrated_ground_minus_wind_m_s = _ground_minus_wind_CAS;
-		airspeed_validated.calibraded_airspeed_synth_m_s = get_synthetic_airspeed(airspeed_validated.throttle_filtered);
+		airspeed_validated.calibraded_airspeed_synth_m_s = get_synthetic_airspeed();
 
 		break;
 
 	case AirspeedSource::SYNTHETIC: {
-			airspeed_validated.throttle_filtered = _throttle_filtered.getState();
-			airspeed_validated.pitch_filtered = _airspeed_validator[0].get_pitch_filtered();
-			float synthetic_airspeed = get_synthetic_airspeed(airspeed_validated.throttle_filtered);
+			float synthetic_airspeed = get_synthetic_airspeed();
 			airspeed_validated.calibrated_airspeed_m_s = synthetic_airspeed;
 			airspeed_validated.indicated_airspeed_m_s = synthetic_airspeed;
 			airspeed_validated.calibraded_airspeed_synth_m_s = synthetic_airspeed;
@@ -916,9 +889,7 @@ void AirspeedModule::select_airspeed_and_publish()
 		airspeed_validated.calibrated_airspeed_m_s = _airspeed_validator[valid_airspeed_index - 1].get_CAS();
 		airspeed_validated.true_airspeed_m_s = _airspeed_validator[valid_airspeed_index - 1].get_TAS();
 		airspeed_validated.calibrated_ground_minus_wind_m_s = _ground_minus_wind_CAS;
-		airspeed_validated.calibraded_airspeed_synth_m_s = get_synthetic_airspeed(airspeed_validated.throttle_filtered);
-		airspeed_validated.airspeed_derivative_filtered = _airspeed_validator[valid_airspeed_index - 1].get_airspeed_derivative();
-		airspeed_validated.pitch_filtered = _airspeed_validator[valid_airspeed_index - 1].get_pitch_filtered();
+		airspeed_validated.calibraded_airspeed_synth_m_s = get_synthetic_airspeed();
 		break;
 	}
 
@@ -945,14 +916,12 @@ void AirspeedModule::select_airspeed_and_publish()
 
 }
 
-float AirspeedModule::get_synthetic_airspeed(float throttle)
+float AirspeedModule::get_synthetic_airspeed()
 {
+	const float throttle = _throttle_filtered.getState();
 	float synthetic_airspeed;
-	_flight_phase_estimation_sub.update();
-	flight_phase_estimation_s flight_phase_estimation = _flight_phase_estimation_sub.get();
 
-	if (flight_phase_estimation.flight_phase != flight_phase_estimation_s::FLIGHT_PHASE_LEVEL
-	    || _time_now_usec > flight_phase_estimation.timestamp + 1_s) {
+	if (!_level_flight) {
 		synthetic_airspeed = _param_fw_airspd_trim.get();
 
 	} else if (throttle < _param_fw_thr_trim.get() && _param_fw_thr_aspd_min.get() > 0.f) {
