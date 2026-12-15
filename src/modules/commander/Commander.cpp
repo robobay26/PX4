@@ -2779,6 +2779,10 @@ void Commander::control_status_leds(bool changed, const uint8_t battery_warning)
 
 	_last_overload = overload;
 
+	if (led_off_mode(_param_sys_led_off.get())) {
+		return;
+	}
+
 #if !defined(CONFIG_ARCH_LEDS) && defined(BOARD_HAS_CONTROL_STATUS_LEDS)
 
 	if (isArmed()) {
