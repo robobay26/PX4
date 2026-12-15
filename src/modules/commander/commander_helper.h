@@ -97,6 +97,12 @@ int led_on(int led);
 int led_off(int led);
 
 /**
+ * LED off mode: turn the board LEDs off when set and release them when cleared again
+ * @return true while LED off mode is active
+ */
+bool led_off_mode(bool off);
+
+/**
  * set the LED color & mode
  * @param color @see led_control_s::COLOR_*
  * @param mode @see led_control_s::MODE_*

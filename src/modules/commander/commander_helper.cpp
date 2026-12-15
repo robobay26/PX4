@@ -384,6 +384,29 @@ int led_off(int led)
 	return px4_ioctl(fd_leds, LED_OFF, led);
 }
 
+bool led_off_mode(bool off)
+{
+	static bool active{false};
+
+	if (off != active) {
+		active = off;
+
+		if (off) {
+			static constexpr int leds[] {LED_BLUE, LED_AMBER, LED_GREEN};
+
+			for (int led : leds) {
+				led_off(led);
+			}
+
+		} else {
+			// nothing else turns the power LED back on, see led_init()
+			led_on(LED_GREEN);
+		}
+	}
+
+	return active;
+}
+
 void rgbled_set_color_and_mode(uint8_t color, uint8_t mode, uint8_t blinks, uint8_t prio)
 {
 	led_control.mode = mode;
