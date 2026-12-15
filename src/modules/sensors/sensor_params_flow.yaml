@@ -18,11 +18,11 @@ parameters:
     SENS_FLOW${i}_DELAY:
       description:
         short: Optical flow sensor ${i} measurement delay relative to IMU
-        long: |-
-          Assumes measurement is timestamped at trailing edge of integration
-          period. Applied to timestamp_sample of the published data. The default
-          matches a DroneCAN flow node, whose frame reaches the flight controller
-          about 7 ms after its integration window closes.
+        long: Time from the end of the integration interval to timestamp_sample.
+          OPTICAL_FLOW_RAD uses the sender's time once timesync has converged,
+          otherwise the arrival time, which includes transport latency. Set
+          to 0 if the sender answers TIMESYNC and timestamps the end of the
+          integration interval. The default suits a DroneCAN flow node.
       type: float
       default: 7.0
       min: 0
