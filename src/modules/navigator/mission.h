@@ -115,16 +115,25 @@ private:
 	/** MIS_ROUTE_JOIN is set and the airframe joins. */
 	bool routeJoinEnabled() const;
 
-	/**
-	 * Plan a join onto the route and store its branch-in point. Within the acceptance radius of the landing it would
-	 * join, it only makes that landing the current item. Only called with routeJoinEnabled().
-	 */
-	void trySetRouteJoinOnActivation();
+	/** Join the route on an airborne start, or hold until a join is found. Returns false while Mission holds. */
+	bool prepareRouteJoin();
+
+	/** Plan a join from the current position and make its item current. Returns false if there is none. */
+	bool planRouteJoin();
+
+	/** While holding: retry the join, and resume Mission once one is found. */
+	void retryRouteJoin();
+
+	hrt_abstime _last_route_join_attempt{0};
+	bool _route_join_inputs_ready{false}; ///< at the previous call: an accepted mission with its cache and the fence ready
+	bool _route_join_hold_reported{false}; ///< the current hold was reported, after its first failed timed retry
 
 	DEFINE_PARAMETERS_CUSTOM_PARENT(
 		MissionBase,
 		(ParamInt<px4::params::MIS_ROUTE_JOIN>)    _param_mis_route_join,
 		(ParamFloat<px4::params::MIS_MC_SEG_DIST>) _param_mis_mc_seg_dist
 	)
+#else
+	static void retryRouteJoin() {}
 #endif // CONFIG_NAVIGATOR_FULL_MISSION_CACHE_SIZE
 };

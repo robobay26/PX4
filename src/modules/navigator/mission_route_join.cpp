@@ -57,30 +57,66 @@ bool Mission::routeJoinEnabled() const
 	       && status.vehicle_type == vehicle_status_s::VEHICLE_TYPE_ROTARY_WING && !status.is_vtol;
 }
 
-void Mission::trySetRouteJoinOnActivation()
+bool Mission::prepareRouteJoin()
 {
-	// A finished mission holds as without the join, so the planned item must still be valid.
-	if (!isMissionValid()
-	    || !_is_current_planned_mission_item_valid
-	    || _land_detected_sub.get().landed
-	    || (_mission.count < 2)) {
-		return;
+	const bool waiting = waitingForRoute();
+	const bool checked = _mission_check_state == MissionCheckState::Complete;
+	const bool can_join = checked && isMissionValid() && _is_current_planned_mission_item_valid;
+
+	// On entry, Mission starts without a join on the ground, after the mission finished or if it failed its checks.
+	if (!waiting && (_land_detected_sub.get().landed || !_is_current_planned_mission_item_valid || (checked && !can_join))) {
+		return true;
 	}
 
-	// Mission continues as without MIS_ROUTE_JOIN; tell the operator the join was skipped.
-	const auto report_unavailable = [this]() {
-		mavlink_log_warning(_navigator->get_mavlink_log_pub(), "Route rejoin unavailable\t");
-		events::send(events::ID("mission_route_rejoin_unavailable"), events::Log::Warning, "Route rejoin unavailable");
-	};
+	const bool inputs_ready = can_join && _navigator->get_mission_route_cache().missionItemsReady(_mission)
+				  && _navigator->get_geofence().isReadyForPathChecks();
+	const bool load_finished = inputs_ready && !_route_join_inputs_ready;
+	_route_join_inputs_ready = inputs_ready;
+	const bool retry = waiting && hrt_elapsed_time(&_last_route_join_attempt) >= 2_s;
 
-	const MissionRouteCache &mission_route_cache = _navigator->get_mission_route_cache();
-
-	if (!mission_route_cache.missionItemsReady(_mission)) {
-		PX4_WARN("Mission route rejoin unavailable: route cache not ready");
-		report_unavailable();
-		return;
+	// While holding, retry every 2 s, and at once when the accepted mission, its cache and the fence become ready.
+	if (waiting && !load_finished && !retry) {
+		return false;
 	}
 
+	// Resume with the join, or without one if MIS_ROUTE_JOIN was turned off during the hold.
+	if ((waiting && !routeJoinEnabled()) || (inputs_ready && planRouteJoin())) {
+		return true;
+	}
+
+	_last_route_join_attempt = hrt_absolute_time();
+
+	if (!waiting) {
+		_navigator->reset_triplets();
+		holdForRoute();
+		_work_item_type = WorkItemType::WORK_ITEM_TYPE_WAIT_FOR_ROUTE;
+		// Report the item, which a restart may have changed: MAVLink sends it back with each fence or rally point upload.
+		set_mission_result();
+		_route_join_hold_reported = false;
+
+	} else if (retry && !_route_join_hold_reported) {
+		// As Return does, report only a hold that outlasts the first timed retry, not a short wait for the fence to load.
+		_route_join_hold_reported = true;
+		mavlink_log_warning(_navigator->get_mavlink_log_pub(), "Route rejoin unavailable, holding\t");
+		events::send(events::ID("mission_route_rejoin_unavailable"), events::Log::Warning, "Route rejoin unavailable, holding");
+	}
+
+	return false;
+}
+
+void Mission::retryRouteJoin()
+{
+	updateMissionInputs();
+
+	// As in Hold mode, a landed report keeps the hold point, so a vehicle that sank climbs back. Retry once airborne.
+	if (!_land_detected_sub.get().landed && prepareRouteJoin()) {
+		_work_item_type = WorkItemType::WORK_ITEM_TYPE_DEFAULT;
+		MissionBase::on_activation();
+	}
+}
+
+bool Mission::planRouteJoin()
+{
 	const vehicle_global_position_s &global_position = _global_pos_sub.get();
 
 	mission_route::MissionResumeRequest request{};
@@ -93,15 +129,14 @@ void Mission::trySetRouteJoinOnActivation()
 				     ? _navigator->get_home_position()->alt : NAN;
 
 	const mission_route::GeofencePathChecker path_checker{_navigator->get_geofence()};
-	MissionRoutePlanner planner{mission_route_cache, &path_checker};
+	MissionRoutePlanner planner{_navigator->get_mission_route_cache(), &path_checker};
 	mission_route::MissionResumePlan join_plan{};
 	const mission_route::FailureReason failure_reason = planner.planMissionResumeJoin(request, join_plan);
 
 	if (failure_reason != mission_route::FailureReason::kNone) {
 		// A FailureReason number: the names would cost flash for one console line.
-		PX4_WARN("Mission route rejoin unavailable: planner failure %d", static_cast<int>(failure_reason));
-		report_unavailable();
-		return;
+		PX4_DEBUG("Mission route rejoin unavailable: planner failure %d", static_cast<int>(failure_reason));
+		return false;
 	}
 
 	_active_jump_anchor = join_plan.active_jump_anchor;
@@ -111,7 +146,7 @@ void Mission::trySetRouteJoinOnActivation()
 
 	// The selected landing is within the acceptance radius: land directly instead of flying a join waypoint.
 	if (join_plan.use_current_altitude) {
-		return;
+		return true;
 	}
 
 	// Pending until setActiveMissionItems() flies it as a work item.
@@ -121,4 +156,5 @@ void Mission::trySetRouteJoinOnActivation()
 
 	mavlink_log_info(_navigator->get_mavlink_log_pub(), "Rejoining mission route\t");
 	events::send(events::ID("mission_route_rejoin"), events::Log::Info, "Rejoining mission route");
+	return true;
 }

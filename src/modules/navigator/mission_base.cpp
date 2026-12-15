@@ -96,18 +96,17 @@ void MissionBase::updateMavlinkMission()
 	mission_s new_mission;
 	_mission_sub.update(&new_mission);
 
-	const bool mission_items_changed = (new_mission.mission_id != _mission.mission_id);
+	const bool mission_items_changed = (new_mission.mission_id != _mission.mission_id) || (new_mission.count != _mission.count);
 	const bool geofence_changed = (new_mission.geofence_id != _mission.geofence_id);
-	// count and land indices only change together with the mission ID.
-	const bool mission_data_changed = mission_items_changed
-					  || (new_mission.mission_dataman_id != _mission.mission_dataman_id)
-					  || (new_mission.current_seq != _mission.current_seq);
 
 	if (new_mission.current_seq < 0) {
 		new_mission.current_seq = math::constrain(_mission.current_seq, int32_t{0},
 					  static_cast<int32_t>(new_mission.count) - 1);
 	}
 
+	const bool mission_data_changed = mission_items_changed
+					  || (new_mission.mission_dataman_id != _mission.mission_dataman_id)
+					  || (new_mission.current_seq != _mission.current_seq);
 	_mission = new_mission;
 
 	if (mission_items_changed) {
@@ -131,7 +130,7 @@ void MissionBase::updateMavlinkMission()
 		_active_jump_anchor = {};
 #endif // CONFIG_NAVIGATOR_FULL_MISSION_CACHE_SIZE
 
-		if (isActive()) {
+		if (missionItemsActive()) {
 			_mission_has_been_activated = true;
 			_navigator->reset_triplets();
 			update_mission();
@@ -141,15 +140,16 @@ void MissionBase::updateMavlinkMission()
 			_mission_has_been_activated = false;
 		}
 
+		// Only a new mission or a selection gives Mission an item to run, not a fence or rally point upload. Set after
+		// the dispatch above: the upload itself must not restart a finished mission, e.g. take off after its landing.
+		_is_current_planned_mission_item_valid = _mission.current_seq >= 0 && _mission.current_seq < _mission.count;
+
 		// reset as when we update mission we don't want to proceed at previous index
 		_inactivation_index = -1;
 	}
-
-	_is_current_planned_mission_item_valid = isMissionValid();
 }
 
-void
-MissionBase::on_inactive()
+void MissionBase::updateMissionInputs()
 {
 	_land_detected_sub.update();
 	_vehicle_status_sub.update();
@@ -162,8 +162,13 @@ MissionBase::on_inactive()
 	/* Check the mission */
 	if (_mission_check_state != MissionCheckState::Complete) {
 		check_mission_valid();
-		_is_current_planned_mission_item_valid = isMissionValid();
 	}
+}
+
+void
+MissionBase::on_inactive()
+{
+	updateMissionInputs();
 
 	if (_vehicle_status_sub.get().arming_state != vehicle_status_s::ARMING_STATE_ARMED) {
 		_system_disarmed_while_inactive = true;
@@ -274,7 +279,6 @@ MissionBase::on_active()
 	/* Check the mission */
 	if (_mission_check_state != MissionCheckState::Complete) {
 		check_mission_valid();
-		_is_current_planned_mission_item_valid = isMissionValid();
 
 		if (_mission_check_state == MissionCheckState::Complete) {
 			update_mission();
@@ -372,38 +376,38 @@ MissionBase::on_active()
 bool
 MissionBase::isLanding()
 {
-	if (hasMissionLandStart() && (_mission.current_seq > _mission.land_start_index)
-	    && (_mission.current_seq <= _mission.land_index)) {
-		static constexpr size_t max_num_next_items{1u};
-		int32_t next_mission_items_index[max_num_next_items];
-		size_t num_found_items;
-
-		getNextPositionItems(_mission.land_start_index + 1, next_mission_items_index, num_found_items, max_num_next_items);
-
-		// vehicle is currently landing if
-		//  mission valid, still flying, and in the landing portion of mission (past land start marker)
-		bool on_landing_stage = (num_found_items > 0U) &&  _mission.current_seq > next_mission_items_index[0U];
-
-		// special case: if the land start index is at a LOITER_TO_ALT WP, then we're in the landing sequence already when the
-		// distance to the WP is below the loiter radius + acceptance.
-		if ((num_found_items > 0U) && _mission.current_seq == next_mission_items_index[0U]
-		    && _mission_item.nav_cmd == NAV_CMD_LOITER_TO_ALT) {
-			const float d_current = get_distance_to_next_waypoint(_mission_item.lat, _mission_item.lon,
-						_navigator->get_global_position()->lat, _navigator->get_global_position()->lon);
-
-			// consider mission_item.loiter_radius invalid if NAN or 0, use default value in this case.
-			const float mission_item_loiter_radius_abs = (PX4_ISFINITE(_mission_item.loiter_radius)
-					&& fabsf(_mission_item.loiter_radius) > FLT_EPSILON) ? fabsf(_mission_item.loiter_radius) :
-					_navigator->get_default_loiter_rad();
-
-			on_landing_stage = d_current <= (_navigator->get_acceptance_radius() + mission_item_loiter_radius_abs);
-		}
-
-		return _navigator->get_mission_result()->valid && on_landing_stage;
-
-	} else {
+	// Holding for a join is not landing, also when the current item is in the landing sequence.
+	if (waitingForRoute() || !hasMissionLandStart() || (_mission.current_seq <= _mission.land_start_index)
+	    || (_mission.current_seq > _mission.land_index)) {
 		return false;
 	}
+
+	static constexpr size_t max_num_next_items{1u};
+	int32_t next_mission_items_index[max_num_next_items];
+	size_t num_found_items;
+
+	getNextPositionItems(_mission.land_start_index + 1, next_mission_items_index, num_found_items, max_num_next_items);
+
+	// vehicle is currently landing if
+	//  mission valid, still flying, and in the landing portion of mission (past land start marker)
+	bool on_landing_stage = (num_found_items > 0U) && _mission.current_seq > next_mission_items_index[0U];
+
+	// special case: if the land start index is at a LOITER_TO_ALT WP, then we're in the landing sequence already when the
+	// distance to the WP is below the loiter radius + acceptance.
+	if ((num_found_items > 0U) && _mission.current_seq == next_mission_items_index[0U]
+	    && _mission_item.nav_cmd == NAV_CMD_LOITER_TO_ALT) {
+		const float d_current = get_distance_to_next_waypoint(_mission_item.lat, _mission_item.lon,
+					_navigator->get_global_position()->lat, _navigator->get_global_position()->lon);
+
+		// consider mission_item.loiter_radius invalid if NAN or 0, use default value in this case.
+		const float mission_item_loiter_radius_abs = (PX4_ISFINITE(_mission_item.loiter_radius)
+				&& fabsf(_mission_item.loiter_radius) > FLT_EPSILON) ? fabsf(_mission_item.loiter_radius) :
+				_navigator->get_default_loiter_rad();
+
+		on_landing_stage = d_current <= (_navigator->get_acceptance_radius() + mission_item_loiter_radius_abs);
+	}
+
+	return _navigator->get_mission_result()->valid && on_landing_stage;
 }
 
 void MissionBase::update_mission()
@@ -818,6 +822,15 @@ bool MissionBase::position_setpoint_equal(const position_setpoint_s *p1, const p
 }
 
 #if CONFIG_NAVIGATOR_FULL_MISSION_CACHE_SIZE > 0
+void MissionBase::holdForRoute()
+{
+	setLoiterItemFromCurrentPositionWithBraking(&_mission_item);
+	// The current altitude, without Hold mode's climb to at least NAV_MIN_LTR_ALT above Home.
+	_mission_item.altitude = _navigator->get_global_position()->alt;
+	mission_item_to_position_setpoint(_mission_item, &_navigator->get_position_setpoint_triplet()->current);
+	_navigator->set_position_setpoint_triplet_updated();
+}
+
 void MissionBase::resetJoinRouteState()
 {
 	_route_join_position = {};
@@ -884,7 +897,7 @@ MissionBase::checkMissionRestart()
 	    && ((_mission.current_seq + 1) == _mission.count)) {
 		setMissionIndex(0);
 		_inactivation_index = -1; // reset
-		_is_current_planned_mission_item_valid = isMissionValid();
+		_is_current_planned_mission_item_valid = true;
 		resetMissionJumpCounter();
 		_navigator->reset_cruising_speed();
 		_navigator->reset_vroi();
@@ -908,7 +921,15 @@ MissionBase::check_mission_valid(bool forced)
 		_navigator->set_mission_result_updated();
 	}
 
-	if (geofence.isFenceUpdatePending()) {
+	const bool fence_ready = geofence.isReadyForPathChecks();
+	_geofence_status_sub.update();
+	const geofence_status_s &fence_status = _geofence_status_sub.get();
+	// The mission topic can name a new geofence_id before Navigator starts loading the fence. A fence that failed to
+	// load for good is not matched, so the checker rejects the mission.
+	const bool fence_mismatch = fence_ready && (fence_status.geofence_id != _mission.geofence_id
+				    || fence_status.status != geofence_status_s::GF_STATUS_READY);
+
+	if (geofence.isFenceUpdatePending() || fence_mismatch) {
 		// Keep the last verdict and recheck once the fence is loaded: an invalid mission now
 		// would make Commander treat it as missing and fail over out of Mission mode.
 		// Only a forced request must run again with matching inputs.
@@ -919,20 +940,8 @@ MissionBase::check_mission_valid(bool forced)
 		return;
 	}
 
-	const bool fence_ready = geofence.isReadyForPathChecks();
-
-	if (!forced) {
-		_geofence_status_sub.update();
-		const geofence_status_s &fence_status = _geofence_status_sub.get();
-		const bool navigation_ready = _navigator->home_global_position_valid()
-					      && (_navigator->get_global_position()->timestamp != 0);
-		// A failed fence load is final: skip the match and let the checker reject the mission.
-		const bool fence_mismatch = fence_ready && ((fence_status.geofence_id != _mission.geofence_id)
-					    || (fence_status.status != geofence_status_s::GF_STATUS_READY));
-
-		if (!navigation_ready || fence_mismatch) {
-			return; // keep the pending request
-		}
+	if (!forced && (!_navigator->home_global_position_valid() || _navigator->get_global_position()->timestamp == 0)) {
+		return;
 	}
 
 	const bool inputs_changed = mission_changed

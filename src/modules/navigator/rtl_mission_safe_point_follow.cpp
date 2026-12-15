@@ -57,6 +57,7 @@ void RtlMissionSafePointFollow::planRoute(const mission_s &mission)
 {
 	const home_position_s &home_position = *_navigator->get_home_position();
 	_mission = mission;
+	_planned_mission_timestamp = mission.timestamp;
 	_planned_home_lat_lon = matrix::Vector2d{home_position.lat, home_position.lon};
 
 	// Drop the old plan first: an upload that is still loading must not keep the route of the mission it replaced.
@@ -139,11 +140,7 @@ void RtlMissionSafePointFollow::on_activation()
 
 	if (!_plan.valid()) {
 		// No route: hold where the vehicle stops, without ending Return or the mission, until RTL finds one.
-		setLoiterItemFromCurrentPositionWithBraking(&_mission_item);
-		// The current altitude, without Hold mode's climb to at least NAV_MIN_LTR_ALT above Home.
-		_mission_item.altitude = _navigator->get_global_position()->alt;
-		mission_item_to_position_setpoint(_mission_item, &_navigator->get_position_setpoint_triplet()->current);
-		_navigator->set_position_setpoint_triplet_updated();
+		holdForRoute();
 		return;
 	}
 
